@@ -2,8 +2,8 @@ name: OCI ARM Stack Auto-Retry
 
 on:
   schedule:
-    # Reintenta cada 10 minutos automáticamenteloool
-    - cron: '*/10 * * * *'
+    # Reintenta en minutos fuera de hora pico (cada 20 min)
+    - cron: '7,27,47 * * * *'
   workflow_dispatch:
 
 concurrency:
