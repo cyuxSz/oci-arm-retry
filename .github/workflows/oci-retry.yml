@@ -1,0 +1,106 @@
+name: OCI ARM Stack Auto-Retry
+
+on:
+  schedule:
+    # Reintenta cada 10 minutos automáticamente
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: oci-arm-retry
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+
+jobs:
+  retry-apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Instalar OCI CLI
+        run: pip install --quiet -r requirements.txt
+
+      - name: Configurar credenciales de OCI
+        env:
+          OCI_CONFIG: ${{ secrets.OCI_CONFIG }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+        run: |
+          if [ -z "$OCI_CONFIG" ] || [ -z "$OCI_PRIVATE_KEY" ]; then
+            echo "❌ Faltan los secrets OCI_CONFIG y/o OCI_PRIVATE_KEY en Settings → Secrets and variables → Actions."
+            exit 1
+          fi
+
+          mkdir -p "$HOME/.oci"
+          printf '%s\n' "$OCI_PRIVATE_KEY" | tr -d '\r' > "$HOME/.oci/oci_api_key.pem"
+          chmod 600 "$HOME/.oci/oci_api_key.pem"
+
+          printf '%s\n' "$OCI_CONFIG" | tr -d '\r' | grep -v '^key_file=' > "$HOME/.oci/config"
+          echo "key_file=$HOME/.oci/oci_api_key.pem" >> "$HOME/.oci/config"
+          chmod 600 "$HOME/.oci/config"
+
+          # Verificación rápida de autenticación
+          oci iam region list --query 'data[0].name' --raw-output > /dev/null
+          echo "✅ Autenticación con Oracle Cloud correcta."
+
+      - name: Ejecutar Apply del Stack
+        env:
+          OCI_STACK_ID: ${{ secrets.OCI_STACK_ID }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          STACK_ID=$(printf '%s' "$OCI_STACK_ID" | tr -d '\r\n ')
+
+          if [ -z "$STACK_ID" ]; then
+            echo "❌ Falta el secret OCI_STACK_ID."
+            exit 1
+          fi
+
+          # Si se pegó por error un Job OCID (ocid1.ormjob...), resuelve el Stack OCID automáticamente
+          if [[ "$STACK_ID" == ocid1.ormjob.* ]]; then
+            echo "ℹ️ Detectado Job OCID; resolviendo el Stack OCID automáticamente..."
+            STACK_ID=$(oci resource-manager job get \
+              --job-id "$STACK_ID" \
+              --query 'data."stack-id"' \
+              --raw-output)
+            echo "✅ Stack OCID resuelto: $STACK_ID"
+          fi
+
+          echo "🚀 Lanzando Apply para el Stack..."
+          JOB_JSON=$(oci resource-manager job create-apply-job \
+            --stack-id "$STACK_ID" \
+            --execution-plan-strategy AUTO_APPROVED \
+            --wait-for-state SUCCEEDED \
+            --wait-for-state FAILED \
+            --wait-interval-seconds 15)
+
+          JOB_ID=$(echo "$JOB_JSON" | jq -r '.data.id')
+          STATUS=$(echo "$JOB_JSON" | jq -r '.data."lifecycle-state"')
+          echo "📋 Job ID: $JOB_ID | Estado: $STATUS"
+
+          if [ "$STATUS" = "SUCCEEDED" ]; then
+            echo "🎉 ¡INSTANCIA CREADA CON ÉXITO! Desactivando este workflow automáticamente..."
+            gh workflow disable oci-retry.yml --repo "$GITHUB_REPOSITORY" || true
+            exit 0
+          fi
+
+          echo "⚠️ El Apply no se completó. Últimas líneas del log:"
+          LOGS=$(oci resource-manager job get-job-logs --job-id "$JOB_ID" | jq -r '.data[-25:][].message' || true)
+          echo "$LOGS"
+
+          if echo "$LOGS" | grep -qiE "Out of (host )?capacity"; then
+            echo "⏳ Todavía sin capacidad ARM en la región. Se volverá a intentar en 10 minutos."
+            exit 0
+          fi
+
+          echo "❌ Falló por un motivo distinto a capacidad. Revisa el log arriba."
+          exit 1
