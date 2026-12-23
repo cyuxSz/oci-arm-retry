@@ -95,7 +95,7 @@ jobs:
           fi
 
           echo "⚠️ El Apply no se completó. Últimas líneas del log:"
-          LOGS=$(oci resource-manager job get-job-logs --job-id "$JOB_ID" | jq -r '.data[-25:][].message' || true)
+          LOGS=$(oci resource-manager job get-job-logs --job-id "$JOB_ID" --all | jq -r '.data[-25:][].message' || true)
           echo "$LOGS"
 
           if echo "$LOGS" | grep -qiE "Out of (host )?capacity"; then
